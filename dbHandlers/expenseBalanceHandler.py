@@ -2,7 +2,7 @@ from collections import defaultdict
 
 from sqlalchemy import func
 
-from models import Balance, Expense
+from models import Balance, Expense, UserTrip
 from flask import g
 
 
@@ -201,20 +201,19 @@ class ExpenseBalanceHandler:
 
         if not expense:
             return False
-        
-        # Store original values for rollback if needed
-        original_amount = expense.expenseAmount
-        original_split = expense.expenseSplitBw
-        original_self = expense.expenseSelf
-        
+
+        # SQLAlchemy tracks the original column values on the session, so a
+        # rollback in the except/validation paths restores them — no need to
+        # snapshot manually.
+        is_self = bool(tripData['selfExpense'])
         try:
             # Update the expense fields
             expense.expenseDate = tripData['date']
             expense.expenseDesc = tripData['description']
             expense.expenseAmount = tripData['amount']
             expense.expensePaidBy = tripData['paidBy']
-            expense.expenseSelf = tripData['selfExpense']
-            
+            expense.expenseSelf = is_self
+
             # Format and store split data with full information preserved
             formatted_split_data = []
             for split in split_list:
@@ -223,24 +222,36 @@ class ExpenseBalanceHandler:
                     'amount': float(split['amount'])
                 })
             expense.expenseSplitBw = json.dumps(formatted_split_data)
-            
+
             # Handle balance record updates
-            if original_self == 0 and tripData['selfExpense'] == 1:
-                # Changed from split to self expense - delete all balance records
+            if is_self:
+                # Self expense has no balance rows — clear any that existed
+                # (covers both was-self and split->self transitions).
                 Balance.query.filter_by(expenseId=expenseId).delete()
-            elif tripData['selfExpense'] == 0:
+            else:
                 # Update or create balance records with correct logic
                 self._update_balance_records(expenseId, split_list, tripData['paidBy'], tripData['amount'])
-            
-            # Commit changes
-            self._dbSession.session.commit()
-            
-            # Validate balance sum for non-self expenses
-            if tripData['selfExpense'] == 0:
+
+            # Validate the new balance rows net to zero BEFORE committing, so
+            # an unbalanced edit is rejected instead of silently corrupting
+            # the trip's accounting. Flush makes the pending rows queryable.
+            if not is_self:
+                self._dbSession.session.flush()
                 balances = self.fetchBalancesByExpense(expenseId)
                 balance_sum = sum(b['amount'] for b in balances)
+                if abs(balance_sum) >= 0.01:
+                    self._dbSession.session.rollback()
+                    from util.logger import Logger
+                    Logger().get_logger().error(
+                        "updateExpense: balances for %s sum to %s, not 0 — rolled back",
+                        expenseId, balance_sum,
+                    )
+                    return False
+
+            # Commit changes
+            self._dbSession.session.commit()
             return True
-            
+
         except Exception as e:
             # Rollback on error
             self._dbSession.session.rollback()
@@ -271,6 +282,18 @@ class ExpenseBalanceHandler:
             for balance in result
         ]
     
+    def userIdsInTrip(self, tripId, userIds):
+        """Return the subset of userIds that are members of the trip."""
+        ids = [int(u) for u in userIds]
+        if not ids:
+            return set()
+        rows = (
+            self._dbSession.session.query(UserTrip.userId)
+            .filter(UserTrip.tripId == tripId, UserTrip.userId.in_(ids))
+            .all()
+        )
+        return {r.userId for r in rows}
+
     def fetchBalancesByExpense(self, expenseId):
         """Fetch all balance records for a specific expense"""
         result = self._dbSession.session.query(Balance).filter_by(expenseId=expenseId).all()

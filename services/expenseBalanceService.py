@@ -51,9 +51,12 @@ class ExpenseBalanceService:
                     split_sum, totalAmount,
                 )
                 return False
-            if not any(int(s.get('userId', -1)) == int(paidBy) and False for s in splitList):
-                # Payer doesn't have to be in the split, but we accept either form.
-                pass
+
+        # Every user referenced by the expense must belong to the trip.
+        # Prevents attributing debts to members of other trips (or to
+        # nobody), whether the write comes from the API or the chat agent.
+        if not self._users_belong_to_trip(tripId, paidBy, splitList, selfExpense):
+            return False
 
         expense['splitbw'] = self._format_split_data(splitList)
 
@@ -78,7 +81,49 @@ class ExpenseBalanceService:
             return False
 
     def editExpenseForTrip(self, expenseId, tripId, editData):
+        """Edit an expense with the same integrity guards as create: the
+        split must sum to the amount, every referenced user must belong to
+        the trip, and the resulting balances must net to zero (the handler
+        rolls back otherwise)."""
+        splitList = editData.get('splitbw') or []
+        paidBy = editData.get('paidBy')
+        totalAmount = editData.get('amount')
+        # Normalise selfExpense once so the handler doesn't have to guess
+        # between JSON true/1/"1".
+        selfExpense = bool(editData.get('selfExpense', False))
+        editData['selfExpense'] = selfExpense
+
+        if totalAmount is None or paidBy is None:
+            logging.error("editExpenseForTrip: missing paidBy/amount")
+            return False
+        if not selfExpense:
+            split_sum = round(sum(float(s.get('amount', 0)) for s in splitList), 2)
+            if abs(split_sum - round(float(totalAmount), 2)) > 0.01:
+                logging.error(
+                    "editExpenseForTrip: splitBetween sum (%s) does not match amount (%s)",
+                    split_sum, totalAmount,
+                )
+                return False
+        if not self._users_belong_to_trip(tripId, paidBy, splitList, selfExpense):
+            return False
+
         return self.Handler.updateExpense(expenseId, tripId, editData)
+
+    def _users_belong_to_trip(self, tripId, paidBy, splitList, selfExpense):
+        """True iff paidBy and every split userId are members of tripId."""
+        try:
+            involved = {int(paidBy)}
+            if not selfExpense:
+                involved |= {int(s['userId']) for s in (splitList or [])}
+        except (TypeError, ValueError, KeyError):
+            logging.error("expense: malformed userId in paidBy/split")
+            return False
+        members = self.Handler.userIdsInTrip(tripId, involved)
+        strangers = involved - members
+        if strangers:
+            logging.error("expense: userIds %s are not members of trip %s", strangers, tripId)
+            return False
+        return True
 
     def deleteExpenseFromTrip(self, expenseId, tripId):
         return self.Handler.deleteExpenseFromTrip(expenseId, tripId)

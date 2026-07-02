@@ -13,3 +13,4 @@ migrations/
 serviceAccountKey.json
 *.log
 *.sql
+*.save

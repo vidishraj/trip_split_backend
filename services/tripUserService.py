@@ -11,11 +11,20 @@ class TripUserService:
         self.Handler = tripUserHandler
 
     def createTrip(self, tripData, currencies, email):
-        newGeneratedId = self.generate_unique_id()
-        while self.tripIdExists(newGeneratedId):
-            newGeneratedId = self.generate_unique_id()
         userId = self.fetchUserIDFromEmail(email)
-        return self.Handler.insertTrip(tripData, ",".join(currencies), newGeneratedId, userId)
+        # Generate-then-insert can still collide under concurrency (two trips
+        # rolling the same 6-char id between the existence check and the
+        # insert). insertTrip returns False on the resulting PK clash, so
+        # retry with a fresh id a few times before giving up.
+        for _ in range(5):
+            newGeneratedId = self.generate_unique_id()
+            if self.tripIdExists(newGeneratedId):
+                continue
+            result = self.Handler.insertTrip(
+                tripData, ",".join(currencies), newGeneratedId, userId)
+            if result:
+                return result
+        return False
 
     def fetchTrip(self, userEmail):
         userId = self.fetchUserIDFromEmail(userEmail)
