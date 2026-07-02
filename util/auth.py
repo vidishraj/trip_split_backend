@@ -2,6 +2,10 @@ from functools import wraps
 from flask import request, jsonify, g
 from firebase_admin import auth
 
+from util.logger import Logger
+
+_log = Logger().get_logger()
+
 
 def require_auth(fn):
     """Verify the Firebase ID token and attach user_email to flask.g."""
@@ -13,7 +17,9 @@ def require_auth(fn):
         try:
             decoded = auth.verify_id_token(header.split(' ', 1)[1])
         except Exception as ex:
-            return jsonify({"Error": f"Auth failed: {ex}"}), 403
+            # Log the real reason server-side; don't leak Firebase internals.
+            _log.warning("Token verification failed: %s", ex)
+            return jsonify({"Error": "Auth failed."}), 403
         user_email = decoded.get('email')
         if not user_email:
             return jsonify({"Error": "Auth failed."}), 403

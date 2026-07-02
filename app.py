@@ -1,4 +1,5 @@
 import os
+import re
 
 from flask import Flask, g
 
@@ -99,19 +100,24 @@ class FlaskApp(Flask):
 
         # Extract schema name from the DATABASE_URL
         schema_name = self.config["SQLALCHEMY_DATABASE_URI"].split("/")[-1]
+        # Schema name is spliced into DDL below (identifiers can't be bound
+        # params). It comes from our own env, but validate it anyway so a
+        # typo/injection in DATABASE_URL can't turn into arbitrary SQL.
+        if not re.fullmatch(r'[A-Za-z0-9_]+', schema_name or ''):
+            raise ValueError(f"Invalid schema name in DATABASE_URL: {schema_name!r}")
 
         try:
             with engine.connect() as connection:
                 # Check if the schema exists
                 result = connection.execute(
-                    text(f"SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = :schema"),
+                    text("SELECT SCHEMA_NAME FROM INFORMATION_SCHEMA.SCHEMATA WHERE SCHEMA_NAME = :schema"),
                     {"schema": schema_name}
                 ).fetchone()
 
                 # Create the schema if it doesn't exist
                 if not result:
                     self.logger.info(f"Schema '{schema_name}' does not exist. Creating schema.")
-                    connection.execute(text(f"CREATE SCHEMA {schema_name}"))
+                    connection.execute(text(f"CREATE SCHEMA `{schema_name}`"))
                 else:
                     self.logger.info(f"Schema '{schema_name}' already exists.")
         except OperationalError as e:
